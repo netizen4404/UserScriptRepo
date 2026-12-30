@@ -33,6 +33,7 @@ export async function mockFal(mode = {}) {
     if (status) return json(200, { status: mode.stall ? 'IN_PROGRESS' : 'COMPLETED' });
     const { input } = submitted[id];
     if (mode.invalid) return json(422, { detail: [{ msg: 'Bad size' }] });
+    if (submitted[id].path === '/openrouter/router/vision') return json(200, mode.silent ? { output: '' } : { output: '<think>hm</think>A small boat.', usage: { cost: 0.0005 } });
     const n = input.num_images ?? 1;
     json(200, { seed: input.seed, images: Array.from({ length: n }, (_, i) => ({ url: `${base}/img/${id}-${'x'.repeat(i)}` })), has_nsfw_concepts: Array.from({ length: n }, (_, i) => !!mode.flagFirst && i === 0) });
   });

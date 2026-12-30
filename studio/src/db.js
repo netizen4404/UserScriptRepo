@@ -24,9 +24,13 @@ export function openDb(dataDir) {
     CREATE INDEX IF NOT EXISTS assets_job ON assets(job_id);
     -- Separate from jobs so that deleting history never lowers the month's total.
     CREATE TABLE IF NOT EXISTS spend (job_id TEXT PRIMARY KEY, month TEXT NOT NULL, usd REAL NOT NULL);
+    -- Photos you add. Removed along with the last run that used them.
+    CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, created INTEGER NOT NULL, file TEXT NOT NULL, mime TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS prompts (id INTEGER PRIMARY KEY, text TEXT NOT NULL, created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS styles (id INTEGER PRIMARY KEY, name TEXT NOT NULL, text TEXT NOT NULL);
   `);
+  const columns = db.prepare('PRAGMA table_info(jobs)').all().map(c => c.name);
+  for (const c of ['output', 'upload_id']) if (!columns.includes(c)) db.exec(`ALTER TABLE jobs ADD COLUMN ${c} TEXT`);
   const get = db.prepare('SELECT value FROM settings WHERE key = ?');
   const set = db.prepare('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   db.setting = (key, fallback) => { const r = get.get(key); return r ? Number(r.value) : fallback; };

@@ -6,19 +6,21 @@ import { openDb } from './db.js';
 import { falClient } from './fal.js';
 import { hfClient } from './hf.js';
 import { jobRunner } from './jobs.js';
+import { MODES, visionCatalog } from './read.js';
 import { BadRequest, HF_SHAPE, MODELS, STYLES } from './models.js';
 
 export function createApp({
   password, dataDir, falKey, hfToken, trustProxy = false,
-  queueUrl = 'https://queue.fal.run', apiUrl = 'https://api.fal.ai', pollMs = 1500, hfFetch,
+  queueUrl = 'https://queue.fal.run', apiUrl = 'https://api.fal.ai', pollMs = 1500, hfFetch, catalogFetch,
 }) {
   if (!password || password.length < 12) throw new Error('Set APP_PASSWORD to at least 12 characters.');
   const root = resolve(dataDir);
   const db = openDb(root);
   const keys = { fal: !!falKey, hf: !!hfToken };
   const hf = hfClient({ token: hfToken, fetch: hfFetch });
+  const vision = visionCatalog(catalogFetch ?? hfFetch);
   const jobs = jobRunner({
-    db, dataDir: root, hf, keys, allowHttp: queueUrl.startsWith('http:'),
+    db, dataDir: root, hf, vision, keys, allowHttp: queueUrl.startsWith('http:'),
     fal: falClient({ key: falKey, queueUrl, apiUrl, pollMs }),
   });
   const guard = auth(db, password);
@@ -45,7 +47,7 @@ export function createApp({
   const present = row => {
     const settings = JSON.parse(row.settings);
     return {
-      id: row.id, created: row.created, source: row.source, model: row.model, modelName: row.model_name,
+      id: row.id, tool: row.tool, output: row.output, upload: row.upload_id, created: row.created, source: row.source, model: row.model, modelName: row.model_name,
       status: row.status, note: row.note, settings,
       usd: db.prepare('SELECT usd FROM spend WHERE job_id = ?').get(row.id)?.usd ?? 0,
       assets: db.prepare('SELECT id, seed, favorite FROM assets WHERE job_id = ? ORDER BY created, rowid').all(row.id),
@@ -54,12 +56,16 @@ export function createApp({
 
   app.get('/api/state', (req, res) => res.json({
     keys, budget: jobs.budget(), hfImageCost: db.setting('hf_image_cost', 0.1),
-    models: MODELS.map(({ price, safety, ...m }) => m), hfShape: HF_SHAPE,
+    models: MODELS.map(({ price, safety, ...m }) => m), hfShape: HF_SHAPE, modes: MODES.map(({ id, label }) => ({ id, label })),
     styles: [...STYLES.map(([name, text]) => ({ name, text })), ...db.prepare('SELECT id, name, text FROM styles ORDER BY name').all()],
     prompts: db.prepare('SELECT id, text FROM prompts ORDER BY created DESC').all(),
   }));
   app.get('/api/hf/models', async (req, res) => res.json(
     await hf.search(String(req.query.q ?? '').slice(0, 100), String(req.query.cursor ?? '').slice(0, 2000))));
+
+  app.get('/api/read/models', async (req, res) => res.json(await vision.all()));
+  app.post('/api/uploads', express.raw({ type: () => true, limit: '12mb' }), async (req, res) =>
+    res.json({ id: await jobs.addUpload(req.body) }));
 
   app.post('/api/quote', async (req, res) => {
     const { usd, basis } = await jobs.plan(req.body);
@@ -72,7 +78,8 @@ export function createApp({
   app.get('/api/jobs', (req, res) => {
     const before = Number(req.query.before) || Number.MAX_SAFE_INTEGER;
     const only = req.query.favorites ? 'AND EXISTS (SELECT 1 FROM assets a WHERE a.job_id = jobs.id AND a.favorite = 1)' : '';
-    const rows = db.prepare(`SELECT * FROM jobs WHERE created < ? ${only} ORDER BY created DESC LIMIT 20`).all(before);
+    const pics = req.query.pictures ? 'AND EXISTS (SELECT 1 FROM assets a WHERE a.job_id = jobs.id)' : '';
+    const rows = db.prepare(`SELECT * FROM jobs WHERE created < ? ${only} ${pics} ORDER BY created DESC LIMIT 20`).all(before);
     res.json({ jobs: rows.map(present), more: rows.length === 20 });
   });
   app.get('/api/jobs/:id', (req, res) => {
@@ -87,7 +94,7 @@ export function createApp({
     res.json({ ok: true });
   });
   app.get('/media/:id', (req, res) => {
-    const a = db.prepare('SELECT file, mime FROM assets WHERE id = ?').get(req.params.id);
+    const a = db.prepare('SELECT file, mime FROM assets WHERE id = ? UNION ALL SELECT file, mime FROM uploads WHERE id = ?').get(req.params.id, req.params.id);
     if (!a) throw new BadRequest('Not found.', 404);
     res.set('Cache-Control', 'private, max-age=3600').type(a.mime);
     if (req.query.download) res.attachment(`studio-${a.file}`);

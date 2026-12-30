@@ -27,6 +27,7 @@ async function setup(t, { mode = {}, dir, ...options } = {}) {
     return { status: res.status, headers: res.headers, body: type.includes('json') ? await res.json() : Buffer.from(await res.arrayBuffer()) };
   };
   const login = () => call('/api/login', 'POST', { password: PASSWORD });
+  const upload = async bytes => (await fetch(`${base}/api/uploads`, { method: 'POST', headers: { 'X-Studio': '1', cookie, 'Content-Type': 'image/png' }, body: bytes })).json();
   const run = async (settings, id = randomUUID()) => {
     const q = await call('/api/quote', 'POST', settings);
     const r = await call('/api/jobs', 'POST', { prompt: 'a boat', ...settings, id, approvedUsd: q.body.usd });
@@ -38,8 +39,14 @@ async function setup(t, { mode = {}, dir, ...options } = {}) {
     }
     throw new Error('job never finished');
   };
-  return { fal, db, dataDir, call, login, run, close };
+  return { fal, db, dataDir, upload, call, login, run, close };
 }
+const catalogFetch = async url => (String(url).includes('openrouter') ? Response.json({ data: [
+  { id: 'google/gemini-x-flash', name: 'Gemini', created: 1, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] }, pricing: { prompt: '0.0000003', completion: '0.0000025' } },
+  { id: 'openrouter/auto', architecture: { input_modalities: ['image'], output_modalities: ['text'] }, pricing: { prompt: '-1', completion: '-1' } },
+  { id: 'a/blind', architecture: { input_modalities: ['text'], output_modalities: ['text'] }, pricing: { prompt: '0', completion: '0' } }] })
+  : Response.json({ data: [{ id: 'q/eye', architecture: { input_modalities: ['image', 'text'] }, reasoning: { supported_efforts: ['high', 'none'] },
+    providers: [{ provider: 'dear', status: 'live', pricing: { input: 5, output: 5 } }, { provider: 'cheap', status: 'live', pricing: { input: 1, output: 2 } }] }] }));
 const schnell = { model: 'fal-ai/flux/schnell' };
 
 test('refuses a short password', () => assert.throws(() => createApp({ password: 'short', dataDir: tmpdir() }), /12 characters/));
@@ -187,4 +194,47 @@ test('Hugging Face: lists, runs with separate seeds, hides flagged models', asyn
   assert.deepEqual(calls.map(c => c.seed).sort(), [5, 6]);
   assert.deepEqual(calls[0].image_size, { width: 1360, height: 768 });
   assert.ok(Math.abs(body.budget.spent - 0.2) < 1e-9);
+});
+
+test('photo to text on fal: sends the photo, records the real cost, cleans up', async t => {
+  const { fal, call, login, run, upload, dataDir } = await setup(t, { catalogFetch });
+  await login();
+  assert.deepEqual((await call('/api/read/models')).body.fal.map(m => m.id), ['google/gemini-x-flash']);
+  const read = { tool: 'photo-to-text', model: 'google/gemini-x-flash' };
+  assert.match((await run({ ...read })).body.error, /Add a photo/);
+  assert.match((await upload('<svg onload=alert(1)>')).error, /not a JPEG/);
+  const { id } = await upload(png());
+  assert.match((await run({ ...read, upload: id, mode: 'question' })).body.error, /question/);
+  assert.equal(fal.submitted.length, 0);
+  const { body } = await run({ ...read, upload: id, mode: 'question', question: 'What is it?' });
+  assert.equal(body.job.output, 'A small boat.');
+  assert.ok(Math.abs(body.budget.spent - 0.0005) < 1e-9);
+  assert.equal(fal.submitted[0].path, '/openrouter/router/vision');
+  assert.match(fal.submitted[0].input.image_urls[0], /^data:image\/png;base64,/);
+  assert.equal(fal.submitted[0].input.prompt, 'What is it?');
+  const second = await run({ ...read, upload: id });
+  await call(`/api/jobs/${body.job.id}`, 'DELETE');
+  assert.equal((await call(`/media/${id}`)).status, 200); // still used by the second run
+  await call(`/api/jobs/${second.body.job.id}`, 'DELETE');
+  assert.equal(readdirSync(join(dataDir, 'media')).length, 0);
+  fal.mode.silent = true;
+  const { id: other } = await upload(png());
+  const empty = await run({ ...read, upload: other });
+  assert.equal(empty.body.job.status, 'failed'); assert.match(empty.body.job.note, /no text/);
+});
+
+test('photo to text on Hugging Face: cheapest provider, no thinking, exact cost', async t => {
+  let sent;
+  const hfFetch = async (url, init) => {
+    if (init?.method !== 'POST') return Response.json({ tags: [] });
+    sent = JSON.parse(init.body);
+    return Response.json({ choices: [{ message: { content: 'Hello' } }], usage: { prompt_tokens: 1000, completion_tokens: 500 } });
+  };
+  const { login, run, upload } = await setup(t, { hfToken: 'hf_x', hfFetch, catalogFetch });
+  await login();
+  const { id } = await upload(png());
+  const { body } = await run({ tool: 'photo-to-text', source: 'hf', model: 'q/eye', mode: 'ocr', upload: id });
+  assert.equal(body.job.output, 'Hello', body.job.note);
+  assert.equal(sent.model, 'q/eye:cheap'); assert.equal(sent.reasoning_effort, 'none');
+  assert.ok(Math.abs(body.budget.spent - 0.002) < 1e-9);
 });

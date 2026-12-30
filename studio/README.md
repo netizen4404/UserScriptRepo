@@ -2,8 +2,8 @@
 
 A private, password-protected web app for making pictures from your phone or computer. API keys stay on the server.
 
-**Ready:** text to photo.
-**Next, one at a time:** photo to text, photo editing, characters, image search, text to video, photo to video, video editing.
+**Ready:** text to photo, photo to text.
+**Next, one at a time:** photo editing, characters, image search, text to video, photo to video, video editing.
 
 ## Run it
 
@@ -27,6 +27,7 @@ Use a host that runs a Dockerfile, provides HTTPS and offers a persistent disk (
 - Every run is priced on the server first and refused if it would pass your monthly limit ($20 until you change it in Settings).
 - fal.ai prices are fetched live where possible. Otherwise the list prices in `src/models.js` are used, and the app says so.
 - Hugging Face models use one assumed price per picture, set in Settings.
+- Photo to text shows the most a run is likely to cost, then records what the service reports it used.
 - These are estimates. Set a spending limit with the provider too.
 - A run whose outcome is unknown stays counted. Deleting history doesn't lower the total.
 
@@ -37,6 +38,8 @@ The models' own safety filters are left at the provider's defaults. Pictures a f
 ## Your data
 
 Everything is in `DATA_DIR` (`./data` by default): `studio.db` and `media/`. Back up that folder.
+
+Photos you add are shrunk to at most 2048 pixels and stripped of hidden details such as location before they leave your phone. They're sent to the service whose model you pick, and deleted from the app along with the last run that used them.
 
 ## Tests
 

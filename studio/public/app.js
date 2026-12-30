@@ -10,6 +10,10 @@ const usd = v => `$${v > 0 && v < 0.1 ? v.toFixed(3) : v.toFixed(2)}`;
 let state;
 let choice = { source: 'fal', model: null, hf: null };
 let style = '';
+let tool = 'text-to-photo';
+let reader = null; // the chosen vision model
+let readers = null; // both services' vision models
+let photo = null; // id of the uploaded photo
 let quote = null;
 let quoteRun = 0;
 let currentJob = null;
@@ -28,8 +32,8 @@ async function api(path, method = 'GET', body) {
   let res;
   try {
     res = await fetch(path, {
-      method, headers: { 'X-Studio': '1', ...(body && { 'Content-Type': 'application/json' }) },
-      body: body && JSON.stringify(body),
+      method, headers: { 'X-Studio': '1', ...(body && { 'Content-Type': body instanceof Blob ? body.type : 'application/json' }) },
+      body: body instanceof Blob ? body : body && JSON.stringify(body),
     });
   } catch { throw new Error("Can't reach the server. Check your connection."); }
   const data = await res.json().catch(() => ({}));
@@ -71,6 +75,76 @@ function values() {
   return v;
 }
 
+function renderTool() {
+  for (const b of $('tools').children) b.setAttribute('aria-pressed', b.dataset.tool === tool);
+  for (const n of document.querySelectorAll('[data-for]')) n.hidden = n.dataset.for !== tool;
+  $('run').textContent = tool === 'photo-to-text' ? 'Read photo' : 'Generate';
+  if (tool === 'text-to-photo') return renderControls();
+  $('question-field').hidden = $('mode').value !== 'question';
+  $('photo-preview').hidden = !photo;
+  if (photo) $('photo-preview').src = `/media/${photo}`;
+  $('photo-label').textContent = photo ? 'Change photo' : 'Add a photo';
+  $('model-name').textContent = reader?.name ?? 'Loading…';
+  $('model-note').textContent = reader ? readerNote(reader) : '';
+  keyNotice(reader?.source);
+  updateQuote();
+}
+const readerNote = m => `${m.source === 'hf' ? `Hugging Face, ${m.provider}` : 'fal.ai'} · $${+m.input.toFixed(3)} in, $${+m.output.toFixed(3)} out per million tokens`;
+for (const b of $('tools').children) b.onclick = guarded(async () => {
+  tool = b.dataset.tool; renderTool();
+  if (tool === 'photo-to-text' && !reader) await loadReaders();
+});
+async function loadReaders() {
+  const r = await api('/api/read/models');
+  readers = { fal: r.fal.map(m => ({ ...m, source: 'fal' })), hf: r.hf.map(m => ({ ...m, source: 'hf' })) };
+  const list = state.keys.fal || !state.keys.hf ? readers.fal : readers.hf;
+  // Start on a small, cheap, well-known model rather than whichever is newest.
+  reader ??= list.find(m => /flash|haiku|-mini\b/i.test(m.id)) ?? list[0] ?? null;
+  if (tool === 'photo-to-text') renderTool();
+}
+$('mode').onchange = renderTool;
+
+// Shrinks the photo in the browser. That also turns iPhone HEIC files into JPEG
+// and drops hidden details such as where the photo was taken.
+async function addPhoto(blob) {
+  let bitmap;
+  try { bitmap = await createImageBitmap(blob); }
+  catch { throw new Error("This browser can't open that file. Try a JPEG or PNG."); }
+  const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+  const canvas = el('canvas', { width: Math.round(bitmap.width * scale), height: Math.round(bitmap.height * scale) });
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, canvas.width, canvas.height);
+  g.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  const jpeg = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.9));
+  photo = (await api('/api/uploads', 'POST', jpeg)).id;
+  renderTool();
+}
+$('photo-file').onchange = guarded(async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (file) await addPhoto(file);
+});
+const readThis = async id => {
+  const res = await fetch(`/media/${id}`);
+  if (!res.ok) throw new Error('That picture could not be opened.');
+  tool = 'photo-to-text';
+  await addPhoto(await res.blob());
+  if (!reader) await loadReaders();
+  show('create'); scrollTo(0, 0);
+};
+$('photo-from-history').onclick = guarded(async () => {
+  const { jobs } = await api('/api/jobs?pictures=1');
+  const pics = jobs.flatMap(j => j.assets);
+  sheet('Pick a picture', pics.length ? el('div', { className: 'pics' }, ...pics.map(a => el('button', {
+    type: 'button', 'aria-label': 'Use this picture', onclick: guarded(async () => { await readThis(a.id); $('sheet').close(); }),
+  }, el('img', { src: `/media/${a.id}`, alt: '', loading: 'lazy' })))) : el('p', {}, "You haven't made any pictures yet."));
+});
+
+function keyNotice(source) {
+  $('key-notice').hidden = !source || state.keys[source];
+  $('key-notice').textContent = `Add ${source === 'hf' ? 'HF_TOKEN' : 'FAL_KEY'} to the server's .env file and restart it to use this model.`;
+}
+
 function renderControls(keep = values()) {
   const m = shape();
   const guidanceDefault = m.guidance?.optional ? '' : m.guidance?.default;
@@ -94,9 +168,7 @@ function renderControls(keep = values()) {
   $('controls').replaceChildren(...parts);
   $('model-name').textContent = choice.source === 'hf' ? choice.hf.id : m.name;
   $('model-note').textContent = choice.source === 'hf' ? 'Hugging Face' : m.note;
-  const missing = !state.keys[choice.source];
-  $('key-notice').hidden = !missing;
-  $('key-notice').textContent = `Add ${choice.source === 'hf' ? 'HF_TOKEN' : 'FAL_KEY'} to the server's .env file and restart it to use this model.`;
+  keyNotice(choice.source);
   updateQuote();
 }
 
@@ -108,15 +180,19 @@ function renderStyles() {
   }, s.name)));
 }
 
-const payload = () => ({
+const payload = () => (tool === 'photo-to-text' ? {
+  tool, source: reader?.source, model: reader?.id, mode: $('mode').value, question: $('question').value, upload: photo,
+} : {
+  tool,
   ...values(), source: choice.source, model: choice.source === 'hf' ? choice.hf.id : choice.model,
   prompt: $('prompt').value, style,
 });
 
-const BASIS = { live: 'current fal.ai price', list: 'from the price list, may be out of date', assumed: 'assumed cost' };
+const BASIS = { live: 'current fal.ai price', list: 'from the price list, may be out of date', assumed: 'assumed cost', most: 'real cost is recorded after the run' };
 let quoteTimer;
 function updateQuote() {
   quote = null; $('run').disabled = true;
+  if (tool === 'photo-to-text' && !reader) return;
   $('estimate').replaceChildren(el('strong', {}, 'Estimating…'), el('small', {}, budgetText()));
   clearTimeout(quoteTimer);
   const run = ++quoteRun;
@@ -137,16 +213,19 @@ function renderEstimate() {
   if (!quote) return;
   const over = quote.budget.spent + quote.usd > quote.budget.limit + 1e-9;
   $('estimate').replaceChildren(
-    el('strong', {}, `About ${usd(quote.usd)}`), el('small', {}, BASIS[quote.basis]),
+    el('strong', {}, `${quote.basis === 'most' ? 'Up to about' : 'About'} ${usd(quote.usd)}`), el('small', {}, BASIS[quote.basis]),
     el('small', {}, over ? 'This would pass your monthly limit.' : budgetText()));
-  $('run').disabled = over || !state.keys[choice.source];
+  $('run').disabled = over || !state.keys[tool === 'photo-to-text' ? reader.source : choice.source];
 }
 $('controls').addEventListener('input', updateQuote);
 
 let pendingId = null;
 $('create').addEventListener('submit', async e => {
   e.preventDefault();
-  if (!$('prompt').value.trim()) { $('prompt').focus(); return toast('Write a prompt first.'); }
+  if (tool === 'photo-to-text') {
+    if (!photo) return toast('Add a photo first.');
+    if ($('mode').value === 'question' && !$('question').value.trim()) { $('question').focus(); return toast('Type your question first.'); }
+  } else if (!$('prompt').value.trim()) { $('prompt').focus(); return toast('Write a prompt first.'); }
   if (!quote || $('run').disabled) return;
   $('run').disabled = true;
   // Reused if the connection drops, so tapping again can't pay twice.
@@ -185,10 +264,19 @@ async function follow(job) {
 
 // ---------- pictures ----------
 function jobCard(job) {
+  const reading = job.tool === 'photo-to-text';
+  const title = reading ? job.settings.question || state.modes.find(m => m.id === job.settings.mode)?.label : job.settings.prompt;
   const card = el('article', { className: 'job' },
-    el('p', { className: 'prompt' }, job.settings.prompt),
+    el('p', { className: 'prompt' }, title),
     el('small', {}, `${job.modelName} · ${new Date(job.created).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · ${usd(job.usd)}`));
-  if (job.status === 'running') card.append(el('div', { className: 'working' }), el('p', {}, 'Making your picture. You can close the app; it will be in History.'));
+  if (job.status === 'running') card.append(el('div', { className: 'working' }), el('p', {}, `${reading ? 'Reading your photo' : 'Making your picture'}. You can close the app; it will be in History.`));
+  if (reading) card.append(el('img', { className: 'source', src: `/media/${job.upload}`, alt: 'The photo that was read', loading: 'lazy' }));
+  if (job.output) card.append(el('div', { className: 'output', tabIndex: 0 }, job.output),
+    el('div', { className: 'row' },
+      el('button', { type: 'button', onclick: () => copy(job.output) }, 'Copy text'),
+      el('button', { type: 'button', onclick: () => {
+        tool = 'text-to-photo'; $('prompt').value = job.output.slice(0, 5000); renderTool(); show('create'); scrollTo(0, 0);
+      } }, 'Use as prompt')));
   if (job.assets.length) card.append(el('div', { className: 'pics' }, ...job.assets.map(a =>
     el('button', { type: 'button', className: a.favorite ? 'fav' : '', 'aria-label': 'Open picture', onclick: e => openPicture(job, a, e.currentTarget) },
       el('img', { src: `/media/${a.id}`, alt: job.settings.prompt.slice(0, 120), loading: 'lazy' })))));
@@ -196,11 +284,22 @@ function jobCard(job) {
   if (job.status !== 'running') card.append(el('div', { className: 'row' },
     el('button', { type: 'button', className: 'quiet', onclick: guarded(() => reuse(job)) }, 'Use these settings'),
     el('button', { type: 'button', className: 'quiet', onclick: guarded(async () => {
-      if (!confirm(job.assets.length ? 'Delete this run and its pictures?' : 'Delete this run?')) return;
+      if (!confirm(job.assets.length ? 'Delete this run and its pictures?' : reading ? 'Delete this run, its text and its photo?' : 'Delete this run?')) return;
       await api(`/api/jobs/${job.id}`, 'DELETE');
+      if (photo && photo === job.upload) { photo = null; if (tool === 'photo-to-text') renderTool(); }
       card.remove();
     }) }, 'Delete')));
   return card;
+}
+
+async function copy(text) {
+  // The clipboard API is missing on plain http, which home Wi-Fi use relies on.
+  if (navigator.clipboard) await navigator.clipboard.writeText(text).catch(() => {});
+  else {
+    const t = el('textarea', { value: text, className: 'visually-hidden' });
+    document.body.append(t); t.select(); document.execCommand('copy'); t.remove();
+  }
+  toast('Copied.');
 }
 
 function sheet(title, ...body) {
@@ -226,24 +325,58 @@ function openPicture(job, a, thumb) {
   sheet('Picture',
     el('img', { className: 'big', src: `/media/${a.id}`, alt: s.prompt.slice(0, 120) }),
     el('div', { className: 'row' }, el('a', { className: 'button', href: `/media/${a.id}?download=1`, download: '' }, 'Download'), fav,
-      el('button', { type: 'button', onclick: guarded(async () => { await reuse(job, a.seed); $('sheet').close(); }) }, 'Use these settings')),
+      el('button', { type: 'button', onclick: guarded(async () => { await reuse(job, a.seed); $('sheet').close(); }) }, 'Use these settings'),
+      el('button', { type: 'button', onclick: guarded(async () => { await readThis(a.id); $('sheet').close(); }) }, 'Read this picture')),
     el('dl', {}, ...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, String(v))])));
 }
 
 async function reuse(job, seed) {
+  if (job.tool === 'photo-to-text') {
+    if (!readers) await loadReaders();
+    const m = readers[job.source].find(x => x.id === job.model);
+    if (!m) throw new Error('That model is not available right now.');
+    reader = m; tool = job.tool; photo = job.upload;
+    $('mode').value = job.settings.mode; $('question').value = job.settings.question ?? '';
+    renderTool(); show('create'); scrollTo(0, 0);
+    return;
+  }
+  tool = 'text-to-photo';
   if (job.source === 'hf') choice = { source: 'hf', model: null, hf: { id: job.model, providers: [job.settings.provider] } };
   else if (state.models.some(m => m.id === job.model)) choice = { source: 'fal', model: job.model, hf: null };
   else throw new Error('That model is no longer in the app.');
   $('prompt').value = job.settings.prompt;
   style = job.settings.style;
   renderStyles();
+  renderTool();
   renderControls({ ...job.settings, seed: seed ?? job.settings.seed });
   show('create');
   scrollTo(0, 0);
 }
 
 // ---------- models ----------
+const modelOption = (name, note, on, pick) => el('button', {
+  type: 'button', className: 'option', 'aria-pressed': on, onclick: () => { pick(); $('sheet').close(); renderTool(); },
+}, el('span', {}, name), el('small', {}, note));
+
+function openReaders() {
+  if (!readers) return;
+  const search = el('input', { type: 'search', placeholder: 'Search models', 'aria-label': 'Search models' });
+  const list = el('div');
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    const group = (title, models) => {
+      const found = models.filter(m => `${m.id} ${m.name}`.toLowerCase().includes(q));
+      return found.length ? [el('h3', {}, title), ...found.map(m => modelOption(m.name, readerNote(m), reader === m, () => { reader = m; }))] : [];
+    };
+    const parts = [...group('fal.ai', readers.fal), ...group('Hugging Face', readers.hf)];
+    list.replaceChildren(...(parts.length ? parts : [el('p', { className: 'hint' }, 'No models found.')]));
+  };
+  search.oninput = draw; draw();
+  sheet('Choose a model', search, list);
+}
+
 $('open-models').onclick = () => {
+  if (tool === 'photo-to-text') return openReaders();
   const search = el('input', { type: 'search', placeholder: 'Search Hugging Face models', 'aria-label': 'Search Hugging Face models' });
   const list = el('div');
   const more = el('button', { type: 'button', className: 'option', hidden: true }, 'Show more');
@@ -263,9 +396,7 @@ $('open-models').onclick = () => {
     } catch (e) { if (mine === run) toast(e.message); }
     if (mine === run) more.disabled = false;
   };
-  const option = (name, note, on, pick) => el('button', {
-    type: 'button', className: 'option', 'aria-pressed': on, onclick: () => { pick(); $('sheet').close(); renderControls(); },
-  }, el('span', {}, name), el('small', {}, note));
+  const option = modelOption;
   search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load(true), 350); };
   more.onclick = () => load(false);
   sheet('Choose a model', el('h3', {}, 'fal.ai'),
@@ -309,7 +440,7 @@ const loadHistory = guarded(async reset => {
   if (r.jobs.length) oldest = r.jobs.at(-1).created;
   $('more').hidden = !r.more;
   if (!$('history').children.length) $('history').append(el('p', { className: 'hint' },
-    $('only-favorites').checked ? 'No favorites yet. Open a picture to add one.' : 'Your pictures will appear here.'));
+    $('only-favorites').checked ? 'No favorites yet. Open a picture to add one.' : 'Your pictures and texts will appear here.'));
 });
 $('more').onclick = () => loadHistory(false);
 $('only-favorites').onchange = () => loadHistory(true);
@@ -346,6 +477,7 @@ async function enter() {
   await refresh();
   choice.model ??= state.models[0].id;
   $('login').hidden = true; $('main').hidden = false;
-  renderStyles(); renderControls(); show('create');
+  $('mode').replaceChildren(...state.modes.map(m => el('option', { value: m.id }, m.label)));
+  renderStyles(); renderTool(); show('create');
 }
 enter().catch(e => { if (e.status !== 401) { showLogin(); $('login-error').textContent = e.message; } });

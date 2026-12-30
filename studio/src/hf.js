@@ -55,6 +55,32 @@ export function hfClient({ token, fetch: fetchImpl = fetch }) {
       return m;
     },
 
+    async assertAllowed(id) {
+      const res = await hub(`${HUB}/${id}?expand[]=tags`);
+      if (((await res.json()).tags ?? []).includes(FLAG)) throw new BadRequest('That model is not available in this app.');
+    },
+
+    // Returns the text and the tokens used, so the run can be costed exactly.
+    async read({ model, provider, effort, prompt, maxTokens, image }) {
+      let res;
+      try {
+        res = await fetchImpl('https://router.huggingface.co/v1/chat/completions', {
+          method: 'POST', signal: AbortSignal.timeout(5 * 60_000),
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: `${model}:${provider}`, max_tokens: maxTokens, ...(effort && { reasoning_effort: effort }),
+            messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: image } }] }],
+          }),
+        });
+      } catch { throw new ProviderError('Lost contact with Hugging Face. The run may still have been charged.', true); }
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        const detail = body?.error?.message ?? body?.error ?? body?.message ?? `error ${res.status}`;
+        throw new ProviderError(`Hugging Face: ${String(typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 300)}`, res.status >= 500);
+      }
+      return { text: body?.choices?.[0]?.message?.content ?? '', usage: body?.usage };
+    },
+
     async generate({ model, provider, prompt, parameters }) {
       try {
         const args = { accessToken: token, model, provider, inputs: prompt, parameters };
